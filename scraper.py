@@ -48,7 +48,7 @@ driver.execute_cdp_cmd('Page.addScriptToEvaluateOnNewDocument', {
     '''
 })
 
-driver.set_page_load_timeout(120) 
+driver.set_page_load_timeout(45) # 네트워크가 차단되어 무한 대기하는 현상을 막기 위해 45초 타임아웃 지정
 
 def safe_clean(td):
     text = td.get_text(separator=" ", strip=True)
@@ -61,7 +61,7 @@ def get_api_data(item_seq):
     api_url = "http://apis.data.go.kr/1471000/DrugPrdtPrmsnInfoService07/getDrugPrdtPrmsnDtlInq06"
     params = {"serviceKey": urllib.parse.unquote(mfds_api_key), "item_seq": item_seq, "type": "json"}
     try:
-        res = requests.get(api_url, params=params, timeout=10).json() 
+        res = requests.get(api_url, params=params, timeout=8).json() 
         return {"ingr": res["body"]["items"][0].get("MAIN_ITEM_INGR", "")}
     except: 
         print(f"      ⚠️ 식약처 API 응답 지연으로 건너뜀 (코드: {item_seq})")
@@ -72,7 +72,7 @@ def get_detail_info(item_seq):
     mfg, rv_type, detail_ingr = "", "", ""
     try:
         driver.get(url)
-        time.sleep(1.5)
+        time.sleep(2.0) # 로드 속도에 따라 충분한 대기 부여
         soup = BeautifulSoup(driver.page_source, "html.parser")
         
         th_mfg = soup.find("th", string=lambda t: t and "위탁제조업체" in t)
@@ -83,8 +83,8 @@ def get_detail_info(item_seq):
         
         th_ingr = soup.find("th", string=lambda t: t and "주성분" in t)
         if th_ingr: detail_ingr = th_ingr.find_next_sibling("td").get_text(separator=", ", strip=True)
-    except Exception:
-        print(f"      ⚠️ 상세페이지 로드 실패로 기본 처리 (코드: {item_seq})")
+    except Exception as e:
+        print(f"      ⚠️ 상세페이지 로드 실패로 기본 처리 (코드: {item_seq}), 원인: {e}")
     return mfg, rv_type, detail_ingr
 
 def run_scraper():
@@ -93,20 +93,32 @@ def run_scraper():
                   f"sYear={today.year}&sMonth={today.month}&sPermitDateStart={start_date.strftime('%Y-%m-%d')}&"
                   f"sPermitDateEnd={today.strftime('%Y-%m-%d')}&btnSearch=")
     
-    try:
-        driver.get(search_url)
-        time.sleep(10) 
-        rows = BeautifulSoup(driver.page_source, "html.parser").find("tbody").find_all("tr")
-    except Exception as e:
-        print(f"❌ 식약처 메인 서버 다운 또는 응답 없음: {e}")
+    rows = []
+    # 메인 목록 조회 자체를 최대 3회까지 재시도하는 안정화 장치 추가
+    for attempt in range(1, 4):
+        try:
+            print(f"🔄 식약처 메인 목록 호출 시도 중 ({attempt}/3)...")
+            driver.get(search_url)
+            time.sleep(8) 
+            tbody = BeautifulSoup(driver.page_source, "html.parser").find("tbody")
+            if tbody:
+                rows = tbody.find_all("tr")
+                if rows:
+                    break
+        except Exception as e:
+            print(f"⚠️ {attempt}회차 메인 목록 호출 실패: {e}")
+            time.sleep(5)
+            
+    if not rows:
+        print("❌ 식약처 메인 서버 다운 또는 응답 없음으로 수집을 중단합니다.")
         driver.quit()
-        return
+        raise RuntimeError("식약처 사이트 연결 불가") # 깃허브 액션에서 비정상 종료 코드로 인식하도록 처리
 
     existing_seqs = []
     try:
         existing_seqs = [str(r.get('품목기준코드', '')) for r in worksheet.get_all_records()]
-    except:
-        print("⚠️ 구글 시트 로드 실패")
+    except Exception as e:
+        print(f"⚠️ 구글 시트 로드 실패: {e}")
 
     count = 0
 
@@ -146,7 +158,7 @@ def run_scraper():
             existing_seqs.append(item_seq)
             count += 1
             print(f"   ✅ 수집됨: {product_name}")
-            time.sleep(0.5)
+            time.sleep(1.0) # 네트워크 부하 방지용 지연시간 추가
         except Exception as item_err:
             print(f"   ⏩ 특정 품목 처리 중 에러 발생(스킵): {item_err}")
             continue
