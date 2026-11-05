@@ -45,8 +45,12 @@ def load_data():
     data = worksheet_data.get_all_records()
     df = pd.DataFrame(data)
 
-    # [🌟 핵심 수정] 주성분명 정규화 (A, B -> B, A 중복 방지)
+    # [🌟 핵심 수정] 주성분명 정규화 (A, B -> B, A 중복 방지 및 '(미분화)' 제거)
     if '주성분' in df.columns:
+        # 1. '(미분화)' 텍스트 제거
+        df['주성분'] = df['주성분'].str.replace(r'\(미분화\)', '', regex=True).str.strip()
+
+        # 2. 가나다순 정렬 정규화
         def normalize_ing(text):
             if not text or pd.isna(text):
                 return text
@@ -170,7 +174,6 @@ try:
                 st.markdown("**1. 누적 AI 효능군 (Top 10)**")
                 if 'AI_분류' in df.columns:
                     c_df_total = make_summary(df, 'AI_분류').head(10)
-                    # 시각적 구분을 위해 코랄색(#FF7F50) 적용
                     st.bar_chart(c_df_total.set_index('AI_분류')['건수'], color="#FF7F50") 
                     st.dataframe(c_df_total, hide_index=True, use_container_width=True)
 
@@ -178,7 +181,6 @@ try:
                 st.markdown("**2. 누적 허가심사 유형 (Top 10)**")
                 if '허가심사유형' in df.columns:
                     t_df_total = make_summary(df, '허가심사유형').head(10)
-                    # 콘플라워 블루(#6495ED) 적용
                     st.bar_chart(t_df_total.set_index('허가심사유형')['건수'], color="#6495ED") 
                     st.dataframe(t_df_total, hide_index=True, use_container_width=True)
 
@@ -186,7 +188,6 @@ try:
                 st.markdown("**3. 누적 주요 성분 (Top 10)**")
                 if '주성분' in df.columns:
                     i_df_total = make_summary(df, '주성분').head(10)
-                    # 골든로드(#DAA520) 적용
                     st.bar_chart(i_df_total.set_index('주성분')['건수'], color="#DAA520") 
                     st.dataframe(i_df_total, hide_index=True, use_container_width=True)
 
