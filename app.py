@@ -3,6 +3,7 @@ import pandas as pd
 import gspread
 import json
 import time
+import re
 from datetime import datetime, timedelta
 import pytz
 from openai import OpenAI
@@ -39,22 +40,45 @@ except Exception as e:
     st.error(f"구글 시트 접근 실패: {e}")
     st.stop()
 
-# 3. 데이터 로드 함수 (성분명 정규화 및 내림차순 정렬 포함)
+# 주성분 누락 시 제품명 괄호 안에서 성분명 추출 (중첩 괄호 유지)
+def extract_ing_from_name(row):
+    ing = str(row.get('주성분', '')).strip()
+    if ing and ing not in ['-', 'None', 'nan', '']:
+        return ing
+    
+    prod_name = str(row.get('제품명', ''))
+    # 중첩 괄호까지 포함하여 바깥 괄호 내부 전체 추출 (예: 소맥추출수성액(1→108))
+    matches = re.findall(r'\(([^()]+(?:\([^()]*\)[^()]*)*)\)', prod_name)
+    
+    exclude_keywords = ['수출용', '수출명', '1회용', '프리필드', '바이알', '앰플', '카트리지', '펜', '내수용', '희귀']
+    
+    for m in matches:
+        m_clean = m.strip()
+        if any(kw in m_clean for kw in exclude_keywords):
+            continue
+        if m_clean:
+            return m_clean
+            
+    return ing
+
+# 3. 데이터 로드 함수 (성분명 추출, 정규화 및 내림차순 정렬 포함)
 @st.cache_data(ttl=600)
 def load_data():
     data = worksheet_data.get_all_records()
     df = pd.DataFrame(data)
 
-    # [🌟 핵심 수정] 주성분명 정규화 (A, B -> B, A 중복 방지 및 '(미분화)' 제거)
     if '주성분' in df.columns:
-        # 1. '(미분화)' 텍스트 제거
-        df['주성분'] = df['주성분'].str.replace(r'\(미분화\)', '', regex=True).str.strip()
+        # 1. 주성분 누락('-', 빈값) 시 제품명 괄호에서 보완 추출
+        if '제품명' in df.columns:
+            df['주성분'] = df.apply(extract_ing_from_name, axis=1)
 
-        # 2. 가나다순 정렬 정규화
+        # 2. '(미분화)' 텍스트 제거
+        df['주성분'] = df['주성분'].astype(str).str.replace(r'\(미분화\)', '', regex=True).str.strip()
+
+        # 3. 다중 성분 가나다순 정렬 정규화 (A, B -> B, A 중복 방지)
         def normalize_ing(text):
-            if not text or pd.isna(text):
+            if not text or text in ['-', 'None', 'nan', '']:
                 return text
-            # 쉼표로 분리 -> 공백 제거 -> 가나다순 정렬 -> 다시 쉼표로 결합
             parts = [p.strip() for p in str(text).split(',')]
             parts.sort()
             return ', '.join(parts)
@@ -85,7 +109,6 @@ def get_ai_analysis(df_input, mode="weekly"):
     if mode == "weekly":
         prompt = f"다음 주간 의약품 허가 목록을 바탕으로 제약 전문가 입장에서 핵심 트렌드 3가지를 요약해줘:\n{summary}"
     else:
-        # 전체 데이터 분석 시 5줄 내외로 제한
         prompt = f"다음 누적 허가 데이터를 바탕으로 전체 시장의 흐름과 전망을 딱 5줄 내외로 짧고 명확하게 요약해줘:\n{summary}"
         
     try:
@@ -125,7 +148,6 @@ try:
             
         st.divider()
 
-        # [🌟 팁] 주간/누적 그래프가 모두 쓸 수 있도록 요약 함수를 바깥으로 뺐습니다!
         def make_summary(df_in, col_name):
             res = df_in[col_name].value_counts().reset_index()
             res.columns = [col_name, '건수']
