@@ -1,10 +1,12 @@
-import os, time, json, requests, urllib.parse, re
+import os, time, json, re
 from bs4 import BeautifulSoup
 from datetime import datetime, timedelta, timezone
 import gspread
 from google.oauth2.service_account import Credentials
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
+
+from ingredient_utils import MfdsClient, clean_ingredient, extract_from_name
 
 # 1. 설정
 scope = ["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/auth/drive"]
@@ -57,16 +59,6 @@ def safe_clean(td):
         text = text.replace(label, "").strip()
     return text
 
-def get_api_data(item_seq):
-    api_url = "http://apis.data.go.kr/1471000/DrugPrdtPrmsnInfoService07/getDrugPrdtPrmsnDtlInq06"
-    params = {"serviceKey": urllib.parse.unquote(mfds_api_key), "item_seq": item_seq, "type": "json"}
-    try:
-        res = requests.get(api_url, params=params, timeout=8).json() 
-        return {"ingr": res["body"]["items"][0].get("MAIN_ITEM_INGR", "")}
-    except: 
-        print(f"      ⚠️ 식약처 API 응답 지연으로 건너뜀 (코드: {item_seq})")
-        return None
-
 def get_detail_info(item_seq):
     url = f"https://nedrug.mfds.go.kr/pbp/CCBBB01/getItemDetail?itemSeq={item_seq}"
     mfg, rv_type, detail_ingr = "", "", ""
@@ -118,9 +110,12 @@ def run_scraper():
     try:
         existing_seqs = [str(r.get('품목기준코드', '')) for r in worksheet.get_all_records()]
     except Exception as e:
-        print(f"⚠️ 구글 시트 로드 실패: {e}")
+        # 기존 목록을 모르는 채로 진행하면 전부 신규로 보고 중복 저장하므로 중단
+        driver.quit()
+        raise RuntimeError(f"구글 시트 로드 실패: {e}")
 
     count = 0
+    mfds = MfdsClient(mfds_api_key)
 
     for row in rows:
         cols = row.find_all("td")
@@ -136,15 +131,16 @@ def run_scraper():
             
             product_name = safe_clean(cols[1])
             
-            api = get_api_data(item_seq)
+            api = mfds.fetch(item_seq)
             mfg, rv_type, detail_ingr = get_detail_info(item_seq)
             
-            raw_ingr = api["ingr"] if (api and api["ingr"]) else detail_ingr
-            if not raw_ingr: raw_ingr = "-" 
-            
-            clean_ingr = re.sub(r'\[M\d+\]', '', raw_ingr)
-            clean_ingr = clean_ingr.replace('|', ', ').strip()
-            clean_ingr = re.sub(r',\s*,', ',', clean_ingr)
+            # 주성분 우선순위: 식약처 API → 상세페이지 → 제품명 괄호
+            clean_ingr = (
+                (api or {}).get("ingredient")
+                or clean_ingredient(detail_ingr)
+                or extract_from_name(product_name)
+                or "-"
+            )
             
             new_row = [
                 item_seq, product_name, clean_ingr, safe_clean(cols[2]), 
