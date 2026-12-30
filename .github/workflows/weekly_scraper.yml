@@ -1,43 +1,284 @@
-name: Weekly Drug Approval & AI Analysis
+import os
+import time
+import json
+import re
+import requests
+import gspread
 
-on:
-  schedule:
-    # 한국 시간 토요일 22:00 (UTC 13:00) 맞춰둠!
-    - cron: '0 13 * * 6'
-  workflow_dispatch: # 수동 실행 버튼
+# 1. 환경 변수 설정
+gcp_secret = os.environ.get("GCP_SERVICE_ACCOUNT")
+sheet_id = os.environ.get("GOOGLE_SHEET_ID")
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
+MFDS_API_KEY = os.environ.get("MFDS_API_KEY")
+FORCE_RECLASSIFY = os.environ.get("FORCE_RECLASSIFY", "false").strip().lower() == "true"
 
-jobs:
-  scrape-and-analyze:
-    runs-on: ubuntu-latest
-    steps:
-      - name: 1. 코드 체크아웃
-        uses: actions/checkout@v3
+if not gcp_secret or not sheet_id or not OPENAI_API_KEY:
+    raise RuntimeError("필수 환경 변수(GCP_SERVICE_ACCOUNT, GOOGLE_SHEET_ID, OPENAI_API_KEY)가 누락되었습니다.")
 
-      - name: 2. 파이썬 설정 (3.11 사용)
-        uses: actions/setup-python@v4
-        with:
-          python-version: '3.11'
+# 2. 구글 시트 인증
+gc = gspread.service_account_from_dict(json.loads(gcp_secret))
+doc = gc.open_by_key(sheet_id)
+worksheet = doc.sheet1
 
-      # 가상 서버에 크롬 브라우저 설치 (에러 방지용)
-      - name: 3. 크롬 브라우저 설치
-        uses: browser-actions/setup-chrome@latest
+# 3. [관리자 설정] 허용 분류 카테고리 (목록 외 임의 생성 금지)
+TARGET_CATEGORIES = [
+    "정장제",
+    "간질환 치료제",
+    "위장관 치료제",
+    "치매 치료제",
+    "고혈압 치료제",
+    "비타민D 유도체",
+    "호흡기계 치료제",
+    "제산제",
+    "감기 치료제",
+    "비뇨기 치료제",
+    "비타민 및 미네랄 보충제",
+    "고지혈 치료제",
+    "ADHD 치료제",
+    "당뇨병 치료제",
+    "탈모 치료제",
+    "항암제",
+    "항혈전제/응고제",
+    "순환기계 복합제",
+]
+TARGET_CATEGORIES_TEXT = ", ".join(TARGET_CATEGORIES)
 
-      # 누락되었던 openai 라이브러리 추가!
-      - name: 4. 필수 라이브러리 설치
-        run: |
-          pip install requests beautifulsoup4 gspread google-auth selenium webdriver-manager openai pytz
+EXCLUDE_KEYWORDS = [
+    "수출용",
+    "수출명",
+    "1회용",
+    "프리필드",
+    "바이알",
+    "앰플",
+    "카트리지",
+    "펜",
+    "내수용",
+    "희귀",
+]
 
-      - name: 5. 데이터 수집 (Scraper)
-        env:
-          GCP_SERVICE_ACCOUNT: ${{ secrets.GCP_SERVICE_ACCOUNT }}
-          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
-          MFDS_API_KEY: ${{ secrets.MFDS_API_KEY }}
-        run: python scraper.py
 
-      - name: 6. AI 데이터 분석 (OpenAI)
-        env:
-          GCP_SERVICE_ACCOUNT: ${{ secrets.GCP_SERVICE_ACCOUNT }}
-          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          MFDS_API_KEY: ${{ secrets.MFDS_API_KEY }}
-        run: python ai_analyst.py
+def normalize_ing_text(text: str) -> str:
+    """(미분화) 제거 및 다중 성분 중복 제거·정렬"""
+    s = str(text or "").strip()
+    if not s or s.lower() in {"-", "none", "nan"}:
+        return s
+    s = re.sub(r"\(미분화\)", "", s).strip()
+    parts = [p.strip() for p in s.split(",") if p.strip()]
+    if not parts:
+        return ""
+    unique_parts = sorted(set(parts))
+    return ", ".join(unique_parts)
+
+
+def extract_ing_from_name(prod_name: str, ingredient: str) -> str:
+    """주성분 누락 시 제품명 괄호(중첩 괄호 포함)에서 성분명 보완"""
+    ing_norm = normalize_ing_text(ingredient)
+    if ing_norm and ing_norm.lower() not in {"-", "none", "nan"}:
+        return ing_norm
+
+    matches = re.findall(r"\(([^()]+(?:\([^()]*\)[^()]*)*)\)", str(prod_name or ""))
+    for m in matches:
+        m_clean = m.strip()
+        if not m_clean:
+            continue
+        if any(kw in m_clean for kw in EXCLUDE_KEYWORDS):
+            continue
+        extracted = normalize_ing_text(m_clean)
+        if extracted:
+            return extracted
+
+    return ing_norm
+
+
+def get_fixed_mapping() -> dict:
+    """매핑사전 시트 로드 (긴 성분명 우선 매칭)"""
+    try:
+        mapping_ws = doc.worksheet("매핑사전")
+        data = mapping_ws.get_all_records()
+        mapping = {}
+        for row in data:
+            key = str(row.get("성분명", "")).strip()
+            val = str(row.get("분류명", "")).strip()
+            if key and val:
+                mapping[key] = val
+        return dict(sorted(mapping.items(), key=lambda x: len(x[0]), reverse=True))
+    except Exception as e:
+        print(f"      ⚠️ 매핑사전 로드 실패(기본값 사용): {e}")
+        return {}
+
+
+def get_efficacy_from_mfds_api(item_seq: str, item_name: str) -> str:
+    """품목기준코드를 우선 사용하여 식약처 공식 효능효과 데이터를 가져옵니다."""
+    if not MFDS_API_KEY:
+        print("      ⚠️ MFDS_API_KEY 미설정")
+        return ""
+
+    url = "http://apis.data.go.kr/1471000/DrugPrdtPrmsnInfoService05/getDrugPrdtPrmsnInq05"
+    params = {
+        "serviceKey": MFDS_API_KEY,
+        "type": "json",
+        "numOfRows": 1,
+        "pageNo": 1,
+    }
+    if item_seq:
+        params["item_seq"] = item_seq
+    else:
+        params["item_name"] = item_name
+
+    try:
+        res = requests.get(url, params=params, timeout=15)
+        res.raise_for_status()
+        data = res.json()
+        items = data.get("body", {}).get("items", [])
+        if isinstance(items, dict):
+            items = [items]
+        if items:
+            raw_efficacy = str(items[0].get("EE_DOC_DATA", "") or "")
+            clean_text = re.sub(r"<[^>]*>", " ", raw_efficacy)
+            return " ".join(clean_text.split())[:2000]
+        return ""
+    except Exception as e:
+        print(f"      ❌ API 호출 실패: {e}")
+        return ""
+
+
+def ask_chatgpt(name: str, ingredient: str, approval_type: str = "", efficacy_text: str = ""):
+    url = "https://api.openai.com/v1/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {OPENAI_API_KEY}",
+        "Content-Type": "application/json",
+    }
+
+    prompt = f"""당신은 대한민국 제약·규제 전문가입니다. 아래 의약품 정보를 분석하여 정확한 효능군을 JSON으로 답하세요.
+
+[분류 규칙]
+1. 반드시 <지정 카테고리> 목록 안에서만 1개를 선택하세요. 목록 밖의 새 분류명을 만들지 마세요.
+<지정 카테고리>: {TARGET_CATEGORIES_TEXT}
+2. 복합제나 제형 특성이 있는 경우에도 가장 대표적인 효능군 1개만 선택하세요.
+3. 설명이나 부연 없이 지정 카테고리 중 가장 가까운 1개만 선택하세요.
+
+[의약품 정보]
+- 제품명: {name}
+- 주성분: {ingredient}
+- 허가심사유형: {approval_type}"""
+
+    if efficacy_text:
+        prompt += f"\n- [공식 효능효과]: {efficacy_text}\n(이 데이터를 최우선 근거로 분류하세요.)"
+
+    prompt += '\n형식: {"category": "분류명"}'
+
+    payload = {
+        "model": "gpt-4o-mini",
+        "temperature": 0,
+        "messages": [{"role": "user", "content": prompt}],
+        "response_format": {"type": "json_object"},
+    }
+
+    try:
+        res = requests.post(url, headers=headers, json=payload, timeout=25)
+        res.raise_for_status()
+        body = res.json()
+        content = body["choices"][0]["message"]["content"]
+        parsed = json.loads(content)
+        cat = str(parsed.get("category", "")).strip()
+        if cat in TARGET_CATEGORIES:
+            return {"category": cat}
+        print(f"      ⚠️ 허용 외 카테고리 응답 무시: {cat}")
+        return None
+    except Exception as e:
+        print(f"      ❌ OpenAI 호출 실패: {e}")
+        return None
+
+
+def flush_updates(batch_updates: list):
+    if not batch_updates:
+        return
+    try:
+        worksheet.batch_update(batch_updates)
+        print(f"   💾 시트 반영 완료 ({len(batch_updates)}개 셀)")
+    except Exception as e:
+        print(f"   ❌ 배치 업데이트 실패: {e}")
+
+
+def main():
+    print(f"=== 🤖 품목기준코드 기반 정밀 분석 가동 (FORCE_RECLASSIFY={FORCE_RECLASSIFY}) ===")
+
+    fixed_mapping = get_fixed_mapping()
+    records = worksheet.get_all_records()
+
+    pending = []
+    for i, r in enumerate(records):
+        current_cat = str(r.get("AI_분류", "")).strip()
+        if FORCE_RECLASSIFY or not current_cat:
+            pending.append({"row_num": i + 2, "data": r})
+
+    if not pending:
+        print(">> 모든 데이터 분류 완료")
+        return
+
+    print(f"   📌 대상 행 수: {len(pending)}건")
+    session_cache = {}
+    batch_updates = []
+
+    for idx, item in enumerate(pending, start=1):
+        r_num = item["row_num"]
+        d = item["data"]
+
+        name = str(d.get("제품명", "")).strip()
+        raw_ingredient = str(d.get("주성분", "")).strip()
+        ingredient = extract_ing_from_name(name, raw_ingredient)
+        approval_type = str(d.get("허가심사유형", "")).strip()
+        item_seq = str(d.get("품목기준코드", "")).strip()
+
+        if not name:
+            continue
+
+        final_cat = None
+
+        # 1. 매핑사전 확인 (긴 성분명 우선, 주성분/제품명 매칭)
+        for key, val in fixed_mapping.items():
+            if (ingredient and key in ingredient) or (key in name):
+                if val in TARGET_CATEGORIES:
+                    final_cat = val
+                    break
+
+        # 2. 세션 캐시 확인 (품목기준코드 + 정규화 주성분 기준)
+        cache_key = f"{item_seq}|{ingredient}"
+        if not final_cat and cache_key in session_cache:
+            final_cat = session_cache[cache_key]
+
+        # 3. 식약처 API 효능효과 조회 + ChatGPT 정밀 분류
+        if not final_cat:
+            print(f"   🧠 [{idx}/{len(pending)}] 분석 중: {name} (코드: {item_seq})...")
+            efficacy_text = ""
+            special_types = ["신약", "자료제출의약품", "희귀", "유전자치료제"]
+            if any(t in approval_type for t in special_types):
+                efficacy_text = get_efficacy_from_mfds_api(item_seq, name)
+
+            res = ask_chatgpt(name, ingredient, approval_type, efficacy_text)
+            if res:
+                final_cat = res.get("category")
+                session_cache[cache_key] = final_cat
+
+        # 4. 업데이트 큐 적재 (J열 AI_분류, 변경 시 C열 주성분 보완)
+        if final_cat:
+            batch_updates.append({"range": f"J{r_num}", "values": [[final_cat]]})
+            if ingredient and ingredient != raw_ingredient:
+                batch_updates.append({"range": f"C{r_num}", "values": [[ingredient]]})
+            print(f"      ✅ 준비 완료 (행 {r_num}): {final_cat}")
+        else:
+            print(f"      ⚠️ 분류 보류 (행 {r_num}): {name}")
+
+        if len(batch_updates) >= 40:
+            flush_updates(batch_updates)
+            batch_updates = []
+
+        time.sleep(0.5)
+
+    flush_updates(batch_updates)
+    print(">> 분석 완료")
+
+
+if __name__ == "__main__":
+    main()
+```[cite: 2, 3, 5]
