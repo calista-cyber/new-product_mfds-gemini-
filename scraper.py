@@ -3,10 +3,11 @@ from bs4 import BeautifulSoup
 from datetime import datetime, timedelta, timezone
 import gspread
 from google.oauth2.service_account import Credentials
+from gspread.utils import rowcol_to_a1
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
 
-from ingredient_utils import MfdsClient, clean_ingredient, extract_from_name
+from ingredient_utils import MfdsClient, clean_ingredient, extract_from_name, is_missing
 
 # 1. 설정
 scope = ["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/auth/drive"]
@@ -59,6 +60,23 @@ def safe_clean(td):
         text = text.replace(label, "").strip()
     return text
 
+def parse_ingredients(soup):
+    """상세페이지 '원료약품 및 분량' 표의 '성분명' 열을 읽는다. (표 밖의 첨가제는 제외)"""
+    names = []
+    for table in soup.find_all("table"):
+        header_row = next((tr for tr in table.find_all("tr") if tr.find("th")), None)
+        if not header_row: continue
+        headers = ["".join(c.get_text().split()) for c in header_row.find_all(["th", "td"])]
+        if not {"성분명", "분량", "규격"} <= set(headers): continue
+        idx = headers.index("성분명")
+        for tr in table.find_all("tr"):
+            cells = tr.find_all(["th", "td"])
+            if tr is header_row or len(cells) != len(headers): continue
+            name = " ".join(cells[idx].get_text(" ", strip=True).split())
+            name = re.sub(r"^성분명\s*", "", name) # 모바일용 라벨이 칸 안에 있는 경우 제거
+            if name and name not in names: names.append(name)
+    return clean_ingredient(", ".join(names))
+
 def get_detail_info(item_seq):
     url = f"https://nedrug.mfds.go.kr/pbp/CCBBB01/getItemDetail?itemSeq={item_seq}"
     mfg, rv_type, detail_ingr = "", "", ""
@@ -73,11 +91,36 @@ def get_detail_info(item_seq):
         th_rv = soup.find("th", string=lambda t: t and "허가심사유형" in t)
         if th_rv: rv_type = th_rv.find_next_sibling("td").text.strip()
         
-        th_ingr = soup.find("th", string=lambda t: t and "주성분" in t)
-        if th_ingr: detail_ingr = th_ingr.find_next_sibling("td").get_text(separator=", ", strip=True)
+        detail_ingr = parse_ingredients(soup)
     except Exception as e:
         print(f"      ⚠️ 상세페이지 로드 실패로 기본 처리 (코드: {item_seq}), 원인: {e}")
     return mfg, rv_type, detail_ingr
+
+def backfill_ingredients(records):
+    """주성분이 비어 있던 기존 행을 상세페이지에서 채우고, AI_분류를 비워 다음 단계(ai_analyst)에서 재분류되게 한다."""
+    targets = [(i, str(r.get('품목기준코드', '')).strip()) for i, r in enumerate(records, start=2) if is_missing(r.get('주성분'))]
+    targets = [(i, seq) for i, seq in targets if seq]
+    if not targets: return
+    print(f"=== 🔧 주성분 누락 {len(targets)}건 보완 시작 ===")
+    header = [h.strip() for h in worksheet.row_values(1)]
+    ingr_col, cat_col = header.index("주성분") + 1, header.index("AI_분류") + 1
+    filled = 0
+    for r_num, item_seq in targets:
+        ingr = get_detail_info(item_seq)[2]
+        if not ingr:
+            print(f"   ➖ [{r_num}행] 상세페이지에서 성분을 찾지 못함 (코드: {item_seq})")
+            continue
+        try:
+            worksheet.batch_update([
+                {"range": rowcol_to_a1(r_num, ingr_col), "values": [[ingr]]},
+                {"range": rowcol_to_a1(r_num, cat_col), "values": [[""]]},
+            ])
+            filled += 1
+            print(f"   ✅ [{r_num}행] {ingr}")
+        except Exception as e:
+            print(f"   ❌ [{r_num}행] 시트 저장 실패: {e}")
+        time.sleep(1.0)
+    print(f"🔧 주성분 {filled}/{len(targets)}건 보완 완료")
 
 def run_scraper():
     print(f"=== 🚀 안정화 수집 시작 ({start_date.strftime('%Y-%m-%d')} ~) ===")
@@ -108,7 +151,8 @@ def run_scraper():
 
     existing_seqs = []
     try:
-        existing_seqs = [str(r.get('품목기준코드', '')) for r in worksheet.get_all_records()]
+        records = worksheet.get_all_records()
+        existing_seqs = [str(r.get('품목기준코드', '')) for r in records]
     except Exception as e:
         # 기존 목록을 모르는 채로 진행하면 전부 신규로 보고 중복 저장하므로 중단
         driver.quit()
@@ -131,13 +175,12 @@ def run_scraper():
             
             product_name = safe_clean(cols[1])
             
-            api = mfds.fetch(item_seq)
             mfg, rv_type, detail_ingr = get_detail_info(item_seq)
             
-            # 주성분 우선순위: 식약처 API → 상세페이지 → 제품명 괄호
+            # 주성분 우선순위: 상세페이지 → 식약처 API → 제품명 괄호
             clean_ingr = (
-                (api or {}).get("ingredient")
-                or clean_ingredient(detail_ingr)
+                detail_ingr
+                or (mfds.fetch(item_seq) or {}).get("ingredient")
                 or extract_from_name(product_name)
                 or "-"
             )
@@ -160,6 +203,7 @@ def run_scraper():
             continue
 
     print(f"🏁 신규 {count}건 업데이트 시도 완료!")
+    backfill_ingredients(records)
     driver.quit()
 
 if __name__ == "__main__":
