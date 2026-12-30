@@ -22,7 +22,7 @@ jobs:
           python << 'EOF'
           import os, urllib.parse, requests
           key = urllib.parse.unquote(os.environ["MFDS_API_KEY"])
-          url = "http://apis.data.go.kr/1471000/DrugPrdtPrmsnInfoService07/getDrugPrdtPrmsnInq07"
+          url = "https://apis.data.go.kr/1471000/DrugPrdtPrmsnInfoService08/getDrugPrdtPrmsnDtlInq08"
           params = {"serviceKey": key, "type": "json", "numOfRows": 5, "pageNo": 1}
           try:
               r = requests.get(url, params=params, timeout=20)
@@ -35,7 +35,7 @@ jobs:
                   rows = items if isinstance(items, list) else [items]
                   print("FIELDS:", list(rows[0].keys()))
                   for it in rows:
-                      print("ROW:", it.get("ITEM_NAME"), "|", it.get("ITEM_PERMIT_DATE"))
+                      print("ROW:", it.get("ITEM_NAME"), "|", it.get("MAIN_ITEM_INGR"))
               except Exception as pe:
                   print("PARSE-ISSUE:", repr(pe))
           except Exception as e:
