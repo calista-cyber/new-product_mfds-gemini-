@@ -3,10 +3,11 @@ import pandas as pd
 import gspread
 import json
 import time
-import re
 from datetime import datetime, timedelta
 import pytz
 from openai import OpenAI
+
+from ingredient_utils import extract_from_name, is_missing
 
 # 1. 페이지 설정
 st.set_page_config(page_title="의약품 허가 인사이트 대시보드", layout="wide")
@@ -43,23 +44,9 @@ except Exception as e:
 # 주성분 누락 시 제품명 괄호 안에서 성분명 추출 (중첩 괄호 유지)
 def extract_ing_from_name(row):
     ing = str(row.get('주성분', '')).strip()
-    if ing and ing not in ['-', 'None', 'nan', '']:
+    if not is_missing(ing):
         return ing
-    
-    prod_name = str(row.get('제품명', ''))
-    # 중첩 괄호까지 포함하여 바깥 괄호 내부 전체 추출 (예: 소맥추출수성액(1→108))
-    matches = re.findall(r'\(([^()]+(?:\([^()]*\)[^()]*)*)\)', prod_name)
-    
-    exclude_keywords = ['수출용', '수출명', '1회용', '프리필드', '바이알', '앰플', '카트리지', '펜', '내수용', '희귀']
-    
-    for m in matches:
-        m_clean = m.strip()
-        if any(kw in m_clean for kw in exclude_keywords):
-            continue
-        if m_clean:
-            return m_clean
-            
-    return ing
+    return extract_from_name(row.get('제품명', '')) or ing
 
 # 3. 데이터 로드 함수 (성분명 추출, 정규화 및 내림차순 정렬 포함)
 @st.cache_data(ttl=600)
@@ -98,9 +85,7 @@ def load_comments():
 
 # AI 분석 함수 (비용 절감을 위해 ttl 제거, 주간/전체 모드 분리)
 @st.cache_data
-def get_ai_analysis(df_input, mode="weekly"):
-    if df_input.empty:
-        return "분석할 데이터가 없습니다."
+def _request_ai_analysis(df_input, mode):
     
     summary = ""
     for _, row in df_input.head(30).iterrows():
@@ -111,10 +96,16 @@ def get_ai_analysis(df_input, mode="weekly"):
     else:
         prompt = f"다음 누적 허가 데이터를 바탕으로 전체 시장의 흐름과 전망을 딱 5줄 내외로 짧고 명확하게 요약해줘:\n{summary}"
         
+    res = ai_client.chat.completions.create(model="gpt-4o-mini", messages=[{"role": "user", "content": prompt}])
+    return res.choices[0].message.content
+
+# 실패 문구는 캐시하지 않도록 예외 처리를 캐시 함수 밖에서 수행
+def get_ai_analysis(df_input, mode="weekly"):
+    if df_input.empty:
+        return "분석할 데이터가 없습니다."
     try:
-        res = ai_client.chat.completions.create(model="gpt-4o-mini", messages=[{"role": "user", "content": prompt}])
-        return res.choices[0].message.content
-    except:
+        return _request_ai_analysis(df_input, mode)
+    except Exception:
         return "AI 분석을 불러올 수 없습니다."
 
 # --- 메인 화면 시작 ---
@@ -234,7 +225,7 @@ try:
             df_list['상세링크'] = 'https://nedrug.mfds.go.kr/pbp/CCBBB01/getItemDetail?itemSeq=' + df_list['품목기준코드'].astype(str)
             
         if search:
-            df_list = df_list[df_list['제품명'].str.contains(search, na=False) | df_list['주성분'].str.contains(search, na=False)]
+            df_list = df_list[df_list['제품명'].astype(str).str.contains(search, regex=False) | df_list['주성분'].astype(str).str.contains(search, regex=False)]
         if sel_cat != "전체":
             df_list = df_list[df_list['AI_분류'] == sel_cat]
 
